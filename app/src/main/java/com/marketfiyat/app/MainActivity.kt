@@ -45,10 +45,23 @@ class MainActivity : AppCompatActivity() {
 
     data class Row(val title: String, val sub: String, val price: String)
 
+    /** Hesaptaki bir satır. key: barkod, "L<id>" (barkodsuz) veya "M<zaman>" (elle tutar). */
+    data class CartLine(
+        val key: String,
+        val name: String,
+        val unitPrice: Double,
+        val unit: String,
+        var qty: Double
+    ) {
+        val total: Double get() = unitPrice * qty
+    }
+
     private lateinit var store: Store
 
     private lateinit var scanner: DecoratedBarcodeView
+    private lateinit var cartScanner: DecoratedBarcodeView
     private lateinit var pageScan: View
+    private lateinit var pageCart: View
     private lateinit var pageProducts: View
     private lateinit var pageLoose: View
     private lateinit var bottomNav: BottomNavigationView
@@ -65,6 +78,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var etLooseSearch: EditText
     private lateinit var looseList: ListView
 
+    private lateinit var tvCartTotal: TextView
+    private lateinit var tvCartCount: TextView
+    private lateinit var tvCartLast: TextView
+    private lateinit var etPaid: EditText
+    private lateinit var tvChange: TextView
+    private val cart = ArrayList<CartLine>()
+    private val cartAdapter by lazy { CartAdapter() }
+
     private val productAdapter by lazy { RowAdapter() }
     private val looseAdapter by lazy { RowAdapter() }
     private var shownProducts: List<Product> = emptyList()
@@ -73,7 +94,7 @@ class MainActivity : AppCompatActivity() {
 
     private var currentTab = R.id.nav_scan
     private var activityResumed = false
-    private var scannerRunning = false
+    private var runningScanner: DecoratedBarcodeView? = null
     private var permissionAsked = false
     private var torchOn = false
     private var dialogOpen = false
@@ -135,11 +156,13 @@ class MainActivity : AppCompatActivity() {
         store = Store(this)
 
         pageScan = findViewById(R.id.pageScan)
+        pageCart = findViewById(R.id.pageCart)
         pageProducts = findViewById(R.id.pageProducts)
         pageLoose = findViewById(R.id.pageLoose)
         bottomNav = findViewById(R.id.bottomNav)
 
         setupScanPage()
+        setupCartPage()
         setupProductsPage()
         setupLoosePage()
 
@@ -165,7 +188,7 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         activityResumed = true
-        if (currentTab == R.id.nav_scan && !hasCameraPermission() && !permissionAsked) {
+        if (tabUsesCamera(currentTab) && !hasCameraPermission() && !permissionAsked) {
             permissionAsked = true
             cameraPermission.launch(Manifest.permission.CAMERA)
         }
@@ -213,15 +236,17 @@ class MainActivity : AppCompatActivity() {
     private fun switchTab(id: Int) {
         currentTab = id
         pageScan.visibility = if (id == R.id.nav_scan) View.VISIBLE else View.GONE
+        pageCart.visibility = if (id == R.id.nav_cart) View.VISIBLE else View.GONE
         pageProducts.visibility = if (id == R.id.nav_products) View.VISIBLE else View.GONE
         pageLoose.visibility = if (id == R.id.nav_loose) View.VISIBLE else View.GONE
         supportActionBar?.title = when (id) {
             R.id.nav_products -> "Barkodlu Ürünler"
             R.id.nav_loose -> "Barkodsuz Ürünler"
+            R.id.nav_cart -> "Hesap"
             else -> getString(R.string.app_name)
         }
         hideKeyboard()
-        if (id == R.id.nav_scan && activityResumed && !hasCameraPermission() && !permissionAsked) {
+        if (tabUsesCamera(id) && activityResumed && !hasCameraPermission() && !permissionAsked) {
             permissionAsked = true
             cameraPermission.launch(Manifest.permission.CAMERA)
         }
@@ -238,21 +263,7 @@ class MainActivity : AppCompatActivity() {
         btnEditScanned = findViewById(R.id.btnEditScanned)
         etManual = findViewById(R.id.etManual)
 
-        val formats = listOf(
-            BarcodeFormat.EAN_13, BarcodeFormat.EAN_8, BarcodeFormat.UPC_A,
-            BarcodeFormat.UPC_E, BarcodeFormat.CODE_128, BarcodeFormat.CODE_39,
-            BarcodeFormat.ITF, BarcodeFormat.QR_CODE
-        )
-        scanner.barcodeView.setDecoderFactory(DefaultDecoderFactory(formats))
-        scanner.setStatusText("")
-        scanner.decodeContinuous(object : BarcodeCallback {
-            override fun barcodeResult(result: BarcodeResult) {
-                val text = result.text
-                if (text != null) onScanned(text)
-            }
-
-            override fun possibleResultPoints(resultPoints: List<ResultPoint>) {}
-        })
+        setupScanner(scanner)
 
         btnEditScanned.setOnClickListener {
             val code = lastScannedBarcode
@@ -269,29 +280,53 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun setupScanner(view: DecoratedBarcodeView) {
+        val formats = listOf(
+            BarcodeFormat.EAN_13, BarcodeFormat.EAN_8, BarcodeFormat.UPC_A,
+            BarcodeFormat.UPC_E, BarcodeFormat.CODE_128, BarcodeFormat.CODE_39,
+            BarcodeFormat.ITF, BarcodeFormat.QR_CODE
+        )
+        view.barcodeView.setDecoderFactory(DefaultDecoderFactory(formats))
+        view.setStatusText("")
+        view.decodeContinuous(object : BarcodeCallback {
+            override fun barcodeResult(result: BarcodeResult) {
+                val text = result.text
+                if (text != null) onScanned(text)
+            }
+
+            override fun possibleResultPoints(resultPoints: List<ResultPoint>) {}
+        })
+    }
+
+    private fun tabUsesCamera(id: Int): Boolean = id == R.id.nav_scan || id == R.id.nav_cart
+
     private fun hasCameraPermission(): Boolean =
         ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
             PackageManager.PERMISSION_GRANTED
 
     private fun updateScannerState() {
-        val shouldRun = activityResumed && currentTab == R.id.nav_scan && hasCameraPermission()
-        if (shouldRun && !scannerRunning) {
-            scanner.resume()
-            scannerRunning = true
-        } else if (!shouldRun && scannerRunning) {
-            scanner.pause()
-            scannerRunning = false
-            torchOn = false
-        }
+        val wanted: DecoratedBarcodeView? =
+            if (!activityResumed || !hasCameraPermission()) null
+            else when (currentTab) {
+                R.id.nav_scan -> scanner
+                R.id.nav_cart -> cartScanner
+                else -> null
+            }
+        if (wanted === runningScanner) return
+        runningScanner?.pause()
+        torchOn = false
+        wanted?.resume()
+        runningScanner = wanted
     }
 
     private fun toggleTorch() {
-        if (!scannerRunning) {
-            toast("Fener sadece Barkod Okut ekranında çalışır")
+        val active = runningScanner
+        if (active == null) {
+            toast("Fener sadece kamera açıkken çalışır")
             return
         }
         torchOn = !torchOn
-        if (torchOn) scanner.setTorchOn() else scanner.setTorchOff()
+        if (torchOn) active.setTorchOn() else active.setTorchOff()
     }
 
     private fun manualLookup() {
@@ -306,11 +341,13 @@ class MainActivity : AppCompatActivity() {
         if (dialogOpen) return
         val code = Store.normalize(raw)
         val now = System.currentTimeMillis()
-        if (code == lastCode && now - lastTime < 2500) return
+        // Hesap ekranında aynı ürün art arda okutulabilsin diye bekleme süresi kısa
+        val wait = if (currentTab == R.id.nav_cart) 1500 else 2500
+        if (code == lastCode && now - lastTime < wait) return
         lastCode = code
         lastTime = now
         beep()
-        showScanResult(code)
+        if (currentTab == R.id.nav_cart) cartScanned(code) else showScanResult(code)
     }
 
     private fun showScanResult(code: String) {
@@ -346,7 +383,7 @@ class MainActivity : AppCompatActivity() {
         } catch (e: Exception) {
             // ses yoksa önemli değil
         }
-        scanner.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+        (runningScanner ?: scanner).performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
     }
 
     // ------------------------------------------------------------------ barkodlu ürünler
@@ -392,7 +429,11 @@ class MainActivity : AppCompatActivity() {
         toast("Silindi: ${p.name}")
     }
 
-    private fun showProductDialog(existing: Product?, presetBarcode: String?) {
+    private fun showProductDialog(
+        existing: Product?,
+        presetBarcode: String?,
+        onSaved: ((Product) -> Unit)? = null
+    ) {
         val v = layoutInflater.inflate(R.layout.dialog_item, null)
         val etBarcode = v.findViewById<EditText>(R.id.etBarcode)
         val etName = v.findViewById<EditText>(R.id.etName)
@@ -416,7 +457,11 @@ class MainActivity : AppCompatActivity() {
 
         dialog.setOnShowListener {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                if (saveProduct(etBarcode, etName, etPrice)) dialog.dismiss()
+                val saved = saveProduct(etBarcode, etName, etPrice)
+                if (saved != null) {
+                    dialog.dismiss()
+                    onSaved?.invoke(saved)
+                }
             }
             if (existing != null) {
                 dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
@@ -437,28 +482,29 @@ class MainActivity : AppCompatActivity() {
         if (startCode.isEmpty()) etBarcode.requestFocus() else etName.requestFocus()
     }
 
-    private fun saveProduct(etBarcode: EditText, etName: EditText, etPrice: EditText): Boolean {
+    private fun saveProduct(etBarcode: EditText, etName: EditText, etPrice: EditText): Product? {
         val code = Store.normalize(etBarcode.text.toString())
         val name = etName.text.toString().trim()
         val price = Store.parsePrice(etPrice.text.toString())
         if (code.isEmpty()) {
             etBarcode.error = "Barkod gerekli"
-            return false
+            return null
         }
         if (name.isEmpty()) {
             etName.error = "Ürün adı gerekli"
-            return false
+            return null
         }
         if (price == null) {
             etPrice.error = "Geçerli bir fiyat girin (örn. 24,90)"
-            return false
+            return null
         }
-        store.products[code] = Product(code, name, price)
+        val product = Product(code, name, price)
+        store.products[code] = product
         store.save()
         refreshProducts()
         if (currentTab == R.id.nav_scan) updateResultCard(code)
         toast("Kaydedildi: $name — ${fmt(price)}")
-        return true
+        return product
     }
 
     // ------------------------------------------------------------------ barkodsuz ürünler
@@ -604,6 +650,226 @@ class MainActivity : AppCompatActivity() {
         refreshLoose()
         toast("Kaydedildi: $name — ${fmt(price)}")
         return true
+    }
+
+    // ------------------------------------------------------------------ hesap (sepet)
+
+    private fun setupCartPage() {
+        cartScanner = findViewById(R.id.cartScanner)
+        setupScanner(cartScanner)
+        tvCartTotal = findViewById(R.id.tvCartTotal)
+        tvCartCount = findViewById(R.id.tvCartCount)
+        tvCartLast = findViewById(R.id.tvCartLast)
+        etPaid = findViewById(R.id.etPaid)
+        tvChange = findViewById(R.id.tvChange)
+
+        val list = findViewById<ListView>(R.id.cartList)
+        list.adapter = cartAdapter
+        list.emptyView = findViewById(R.id.cartEmpty)
+        list.setOnItemClickListener { _, _, position, _ ->
+            cart.getOrNull(position)?.let { showQtyDialog(it) }
+        }
+        list.setOnItemLongClickListener { _, _, position, _ ->
+            cart.getOrNull(position)?.let { removeCartLine(it) }
+            true
+        }
+
+        findViewById<Button>(R.id.btnCartLoose).setOnClickListener { pickLooseForCart() }
+        findViewById<Button>(R.id.btnCartAmount).setOnClickListener { addManualAmount() }
+        findViewById<Button>(R.id.btnCartClear).setOnClickListener {
+            if (cart.isEmpty()) {
+                clearCart()
+            } else {
+                AlertDialog.Builder(this)
+                    .setTitle("Yeni hesap")
+                    .setMessage("Sepetteki ${cart.size} kalem temizlensin mi?")
+                    .setPositiveButton("Temizle") { _, _ -> clearCart() }
+                    .setNegativeButton("Vazgeç", null)
+                    .show()
+            }
+        }
+        etPaid.doAfterTextChanged { updateCartTotals() }
+        updateCartTotals()
+    }
+
+    private fun cartScanned(code: String) {
+        val p = store.products[code]
+        if (p != null) {
+            addToCart(p.barcode, p.name, p.price, "adet", 1.0)
+        } else {
+            tvCartLast.text = "Kayıtlı olmayan barkod: $code"
+            showProductDialog(null, code) { saved ->
+                addToCart(saved.barcode, saved.name, saved.price, "adet", 1.0)
+            }
+        }
+    }
+
+    private fun addToCart(key: String, name: String, unitPrice: Double, unit: String, qty: Double) {
+        val existing = cart.firstOrNull { it.key == key }
+        val line = if (existing != null) {
+            existing.qty += qty
+            cart.remove(existing)
+            existing
+        } else {
+            CartLine(key, name, unitPrice, unit, qty)
+        }
+        cart.add(0, line) // son eklenen en üstte
+        tvCartLast.text = "+ ${fmtQty(qty, unit)} $name  ${fmt(unitPrice * qty)}"
+        refreshCart()
+    }
+
+    private fun removeCartLine(line: CartLine) {
+        cart.remove(line)
+        tvCartLast.text = "Çıkarıldı: ${line.name}"
+        refreshCart()
+    }
+
+    private fun clearCart() {
+        cart.clear()
+        etPaid.setText("")
+        tvCartLast.text = "Yeni hesap. Barkodları okutun."
+        refreshCart()
+    }
+
+    private fun refreshCart() {
+        cartAdapter.notifyDataSetChanged()
+        updateCartTotals()
+    }
+
+    private fun cartTotal(): Double = cart.sumOf { it.total }
+
+    private fun updateCartTotals() {
+        val total = cartTotal()
+        tvCartTotal.text = fmt(total)
+        val pieces = cart.sumOf { if (it.unit == "kg") 1.0 else it.qty }
+        tvCartCount.text = "${cart.size} kalem · ${fmtNumber(pieces)} ürün"
+        val paid = Store.parsePrice(etPaid.text.toString())
+        tvChange.text = when {
+            paid == null -> ""
+            paid + 0.001 >= total -> "Para üstü: ${fmt(paid - total)}"
+            else -> "Eksik: ${fmt(total - paid)}"
+        }
+    }
+
+    private fun pickLooseForCart() {
+        if (store.loose.isEmpty()) {
+            toast("Önce Barkodsuz sekmesinden ürün ekleyin")
+            return
+        }
+        val items = store.loose.sortedWith(Comparator { a, b ->
+            val c = categoryOrder(a.category) - categoryOrder(b.category)
+            if (c != 0) c else collator.compare(a.name, b.name)
+        })
+        val labels = items.map { "${it.name}  —  ${fmt(it.price)} / ${it.unit}" }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Barkodsuz ürün seç")
+            .setItems(labels) { _, which ->
+                val item = items[which]
+                if (item.unit == "kg") {
+                    askNumber("${item.name} — kaç kg?", "örn. 0,5 veya 1,25", "") { kg ->
+                        addToCart("L${item.id}", item.name, item.price, item.unit, kg)
+                    }
+                } else {
+                    addToCart("L${item.id}", item.name, item.price, item.unit, 1.0)
+                }
+            }
+            .setNegativeButton("Vazgeç", null)
+            .show()
+    }
+
+    private fun addManualAmount() {
+        askNumber("Tutar ekle", "Tutar (₺)", "") { amount ->
+            addToCart("M${System.currentTimeMillis()}", "Diğer tutar", amount, "adet", 1.0)
+        }
+    }
+
+    private fun showQtyDialog(line: CartLine) {
+        val title = "${line.name} — ${if (line.unit == "kg") "kaç kg?" else "adet"}"
+        askNumber(title, "Miktar (0 = çıkar)", fmtNumber(line.qty)) { q ->
+            if (q <= 0.0) {
+                removeCartLine(line)
+            } else {
+                line.qty = q
+                refreshCart()
+            }
+        }
+    }
+
+    private fun changeQty(line: CartLine, delta: Int) {
+        val step = if (line.unit == "kg") 0.1 else 1.0
+        val q = Math.round((line.qty + delta * step) * 1000.0) / 1000.0
+        if (q <= 0.0) removeCartLine(line) else {
+            line.qty = q
+            refreshCart()
+        }
+    }
+
+    /** Sayı soran küçük pencere; 0 dahil geçerli sayıyı onOk'a verir. */
+    private fun askNumber(title: String, hint: String, start: String, onOk: (Double) -> Unit) {
+        val et = EditText(this)
+        et.inputType = android.text.InputType.TYPE_CLASS_NUMBER or
+            android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL
+        et.keyListener = android.text.method.DigitsKeyListener.getInstance("0123456789.,")
+        et.hint = hint
+        et.setText(start)
+        et.setSelectAllOnFocus(true)
+        val pad = (20 * resources.displayMetrics.density).toInt()
+        val box = android.widget.FrameLayout(this)
+        box.setPadding(pad, pad / 2, pad, 0)
+        box.addView(et)
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(title)
+            .setView(box)
+            .setPositiveButton("Tamam", null)
+            .setNegativeButton("Vazgeç", null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val v = Store.parsePrice(et.text.toString())
+                if (v == null) {
+                    et.error = "Geçerli bir sayı girin"
+                } else {
+                    dialog.dismiss()
+                    onOk(v)
+                }
+            }
+        }
+        dialog.setOnDismissListener {
+            dialogOpen = false
+            lastTime = System.currentTimeMillis()
+        }
+        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE)
+        dialogOpen = true
+        dialog.show()
+        et.requestFocus()
+    }
+
+    private fun fmtNumber(v: Double): String {
+        return if (v == Math.floor(v)) v.toLong().toString()
+        else String.format(trLocale, "%.3f", v).trimEnd('0').trimEnd(',')
+    }
+
+    private fun fmtQty(q: Double, unit: String): String =
+        if (unit == "adet") "${fmtNumber(q)}×" else "${fmtNumber(q)} $unit"
+
+    inner class CartAdapter : BaseAdapter() {
+        override fun getCount(): Int = cart.size
+        override fun getItem(position: Int): Any = cart[position]
+        override fun getItemId(position: Int): Long = position.toLong()
+
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
+            val v = convertView ?: layoutInflater.inflate(R.layout.cart_row, parent, false)
+            val line = cart[position]
+            v.findViewById<TextView>(R.id.cartName).text = line.name
+            v.findViewById<TextView>(R.id.cartDetail).text =
+                if (line.unit == "adet") "${fmtNumber(line.qty)} × ${fmt(line.unitPrice)}"
+                else "${fmtNumber(line.qty)} ${line.unit} × ${fmt(line.unitPrice)}"
+            v.findViewById<TextView>(R.id.cartLineTotal).text = fmt(line.total)
+            v.findViewById<View>(R.id.cartMinus).setOnClickListener { changeQty(line, -1) }
+            v.findViewById<View>(R.id.cartPlus).setOnClickListener { changeQty(line, +1) }
+            return v
+        }
     }
 
     // ------------------------------------------------------------------ yardımcılar
