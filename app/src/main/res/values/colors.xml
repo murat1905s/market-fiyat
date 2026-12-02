@@ -1,0 +1,7 @@
+<resources>
+    <color name="primary">#2E7D32</color>
+    <color name="primary_dark">#1B5E20</color>
+    <color name="accent">#EF6C00</color>
+    <color name="text_main">#212121</color>
+    <color name="text_sub">#757575</color>
+</resources>
